@@ -1,11 +1,12 @@
 """FastAPI endpoints for provider-neutral EHR workflows."""
 
+import hashlib
 import json
 import logging
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from importlib.metadata import entry_points
 from typing import Any
 from urllib.parse import urlencode
@@ -50,6 +51,7 @@ from folium_agents.core.ehr import (
     PATIENT_SEARCH_SESSION_TTL_SECONDS,
     AuthorizationExpired,
     EHRConnector,
+    EHRLaunchConnector,
     EHRProvider,
     PatientClaimsConnector,
     PatientSearchAuthorizationExpired,
@@ -72,6 +74,7 @@ SESSION_TTL_SECONDS = 24 * 60 * 60
 MAX_MODEL_TOOL_CALLS = 3
 MAX_MESSAGES = 20
 MAX_TOOL_RESPONSE_CHARS = 64_000
+LAUNCH_TTL_SECONDS = 300
 
 
 CONNECTOR_ENTRY_POINT_GROUP = "folium_agents.connectors"
@@ -120,9 +123,7 @@ def discover_connectors(
         patient_search = (
             connector if isinstance(connector, PatientSearchConnector) else None
         )
-        claims = (
-            connector if isinstance(connector, PatientClaimsConnector) else None
-        )
+        claims = connector if isinstance(connector, PatientClaimsConnector) else None
         if ehr_connector is None and patient_search is None and claims is None:
             raise TypeError(
                 f"EHR provider {point.name!r} implements no supported capability."
@@ -146,6 +147,16 @@ connectors = discover_connectors(
 )
 sessions: dict[str, ChatSessionState] = {}
 patient_search_sessions: dict[str, PatientSearchSessionState] = {}
+
+
+@dataclass
+class PendingEHRLaunch:
+    session_id: str
+    browser_secret: str
+    created_at: float
+
+
+ehr_launches: dict[str, PendingEHRLaunch] = {}
 app = FastAPI(title="Folium Agents API", version="0.1.0")
 store = connection_store()
 for library in ("httpx", "httpx2", "httpcore", "openai"):
@@ -179,6 +190,9 @@ async def request_diagnostics(request: Request, call_next):
         if route_name != "health_check":
             diagnostic(f"api.{route_name}", status=response.status_code)
         response.headers["X-Correlation-ID"] = request_id
+        if request.url.path in {"/api/epic/launch", "/api/epic/callback"}:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
         return response
     except Exception as error:  # noqa: BLE001 - redaction boundary for provider failures
         diagnostic("api.unhandled", error=error)
@@ -310,6 +324,12 @@ def _session_or_404(session_id: str) -> ChatSessionState:
 
 def _prune_expired_sessions() -> None:
     now = time.time()
+    for state, launch in list(ehr_launches.items()):
+        if now - launch.created_at >= LAUNCH_TTL_SECONDS:
+            ehr_launches.pop(state)
+            provider = _provider_or_none("epic")
+            if provider is not None and provider.connector is not None:
+                provider.connector.end_session(launch.session_id)
     expired_search_sessions = [
         session_id
         for session_id, session in patient_search_sessions.items()
@@ -399,14 +419,124 @@ async def create_patient_search_session() -> CreatedPatientSearchSession:
     )
 
 
+def _launch_cookie_name(state: str) -> str:
+    return f"folium_launch_{hashlib.sha256(state.encode()).hexdigest()}"
+
+
+@app.get("/api/epic/launch")
+async def start_epic_ehr_launch(request: Request) -> RedirectResponse:
+    if request.url.scheme != "https" and request.url.hostname not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }:
+        raise HTTPException(status_code=400, detail="EHR launch requires HTTPS.")
+    issuers = request.query_params.getlist("iss")
+    handles = request.query_params.getlist("launch")
+    if len(issuers) != 1 or len(handles) != 1:
+        raise HTTPException(status_code=400, detail="Invalid SMART launch request.")
+    provider = _provider_or_none("epic")
+    connector = provider.connector if provider is not None else None
+    if not isinstance(connector, EHRLaunchConnector):
+        raise HTTPException(status_code=501, detail="EHR launch is unavailable.")
+    _prune_expired_sessions()
+    session_id = secrets.token_urlsafe(32)
+    try:
+        authorization = await connector.start_ehr_launch(
+            session_id, issuers[0], handles[0]
+        )
+    except (httpx.HTTPError, ValueError) as error:
+        diagnostic("oauth.ehr_launch_start_failed", error=error)
+        raise HTTPException(
+            status_code=400, detail="EHR launch could not be started."
+        ) from error
+    browser_secret = secrets.token_urlsafe(32)
+    ehr_launches[authorization.state] = PendingEHRLaunch(
+        session_id=session_id, browser_secret=browser_secret, created_at=time.time()
+    )
+    response = RedirectResponse(authorization.authorization_url)
+    response.set_cookie(
+        _launch_cookie_name(authorization.state),
+        browser_secret,
+        max_age=LAUNCH_TTL_SECONDS,
+        path="/api/epic/callback",
+        secure=request.url.scheme == "https",
+        httponly=True,
+        samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @app.get("/api/{provider_id}/callback")
 async def connector_callback(
+    request: Request,
     provider_id: str,
     state: str,
     code: str | None = None,
     error: str | None = None,
 ) -> RedirectResponse:
     _prune_expired_sessions()
+    if not state.isascii() or len(state) > 512:
+        raise HTTPException(status_code=400, detail="Invalid SMART state.")
+    pending = ehr_launches.get(state) if provider_id == "epic" else None
+    if pending is not None:
+        cookie_name = _launch_cookie_name(state)
+        browser_secret = request.cookies.get(cookie_name, "")
+        if not secrets.compare_digest(
+            pending.browser_secret.encode(), browser_secret.encode()
+        ):
+            raise HTTPException(
+                status_code=400, detail="Invalid SMART browser session."
+            )
+        ehr_launches.pop(state)
+        provider = _provider_or_none(provider_id)
+        connector = provider.connector if provider is not None else None
+        if not isinstance(connector, EHRLaunchConnector) or provider is None:
+            raise HTTPException(status_code=501, detail="EHR launch is unavailable.")
+        if error or not code:
+            if provider.connector is not None:
+                provider.connector.end_session(pending.session_id)
+            raise HTTPException(
+                status_code=400,
+                detail="EHR launch authorization was denied or incomplete.",
+            )
+        try:
+            patient_id = await connector.complete_ehr_launch(
+                pending.session_id, state=state, code=code
+            )
+        except (httpx.HTTPError, ValueError) as exception:
+            diagnostic("oauth.ehr_launch_exchange_failed", error=exception)
+            if provider.connector is not None:
+                provider.connector.end_session(pending.session_id)
+            raise HTTPException(
+                status_code=502, detail="EHR launch authorization failed."
+            ) from exception
+        session = ChatSessionState(
+            patient_id=patient_id, provider_id=provider_id, authorization_state=""
+        )
+        sessions[pending.session_id] = session
+        if store:
+            store.save(
+                "api",
+                pending.session_id,
+                {
+                    "patient_id": patient_id,
+                    "provider_id": provider_id,
+                    "authorization_state": "",
+                    "created_at": session.created_at,
+                },
+                session.created_at + SESSION_TTL_SECONDS,
+            )
+        response = RedirectResponse(
+            f"{settings.frontend_origin}/?{urlencode({'session_id': pending.session_id})}"
+        )
+        response.delete_cookie(cookie_name, path="/api/epic/callback")
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        diagnostic("oauth.ehr_launch_connected")
+        return response
     session_id = next(
         (
             key
