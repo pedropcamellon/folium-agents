@@ -13,18 +13,13 @@ type Turn = {
 type ChatProps = {
   sessionId: string;
   connected: boolean;
-  onBusyChange: (busy: boolean) => void;
 };
 
 function messageFromError(reason: unknown): string {
   return reason instanceof Error ? reason.message : "The request failed.";
 }
 
-export default function Chat({
-  sessionId,
-  connected,
-  onBusyChange,
-}: ChatProps) {
+export default function Chat({ sessionId, connected }: ChatProps) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
@@ -41,7 +36,6 @@ export default function Chat({
     if (!prompt || !sessionId || !connected || busy) return;
     setQuestion("");
     setBusy(true);
-    onBusyChange(true);
     setRetrieving(true);
     const index = turns.length;
     setTurns((current) => [...current, { question: prompt }]);
@@ -62,20 +56,12 @@ export default function Chat({
     } finally {
       setRetrieving(false);
       setBusy(false);
-      onBusyChange(false);
     }
   }
 
   return (
     <>
-      <section className="panel chat-panel">
-        <div className="chat-panel-heading">
-          <div>
-            <p className="section-kicker">Folium Agents</p>
-            <h2>Ask about Clinical or Financials</h2>
-          </div>
-          <span className="read-only-badge">Read only</span>
-        </div>
+      <section className="panel chat-panel" aria-label="Ask about this patient">
         <section
           className="conversation"
           aria-live="polite"
@@ -87,11 +73,13 @@ export default function Chat({
                 ?
               </span>
               <h3>
-                {connected ? "What would you like to know?" : "Chat unavailable"}
+                {connected
+                  ? "What would you like to know about this patient?"
+                  : "Chat unavailable"}
               </h3>
               <p className="muted">
                 {connected
-                  ? "Ask about authorized clinical records or claims. Answers use available evidence and disclose missing information."
+                  ? "Ask about this patient's chart. Answers use available evidence and disclose missing information."
                   : "Connect an authorized patient before starting a conversation."}
               </p>
             </div>
@@ -107,9 +95,7 @@ export default function Chat({
                       <summary>Sources ({turn.result.sources.length})</summary>
                       <ul>
                         {turn.result.sources.map((source) => (
-                          <li
-                            key={`${source.sourceType}/${source.sourceId}`}
-                          >
+                          <li key={`${source.sourceType}/${source.sourceId}`}>
                             <strong>
                               {source.sourceType}/{source.sourceId}
                             </strong>
@@ -151,14 +137,14 @@ export default function Chat({
         </section>
         <form className="composer" onSubmit={submit}>
           <label className="sr-only" htmlFor="question">
-            Ask a Clinical or Financials question
+            Ask about this patient
           </label>
           <textarea
             id="question"
             rows={2}
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
-            placeholder="Ask about clinical records or claims"
+            placeholder="Ask a question about this patient's chart"
             disabled={!connected || busy}
           />
           <Button
@@ -170,10 +156,9 @@ export default function Chat({
         </form>
       </section>
       <p className="clinical-disclaimer">
-        Synthetic data only. Responses are not a substitute for clinical
-        judgment and do not diagnose, recommend treatment, place orders, or
-        change the medical record. Financial responses require human review; no
-        payments or other financial actions are executed.
+        Read-only chat. No changes are made to the patient chart. Synthetic data
+        only; responses do not replace clinical judgment or provide diagnosis or
+        treatment advice.
       </p>
     </>
   );

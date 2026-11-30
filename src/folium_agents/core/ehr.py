@@ -132,6 +132,17 @@ class EHRConnector(Protocol):
 
 
 @runtime_checkable
+class EHRLaunchConnector(Protocol):
+    async def start_ehr_launch(
+        self, session_id: str, issuer: str, launch: str
+    ) -> AuthorizationRequest: ...
+
+    async def complete_ehr_launch(
+        self, session_id: str, *, state: str, code: str
+    ) -> str: ...
+
+
+@runtime_checkable
 class PatientSearchConnector(Protocol):
     """Provider capability for separately authorized patient discovery."""
 

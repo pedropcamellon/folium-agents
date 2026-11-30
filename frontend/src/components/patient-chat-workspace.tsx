@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import {
   ApiRequestError,
   ConnectionStatus,
@@ -19,13 +18,11 @@ function messageFromError(reason: unknown, fallback: string): string {
 }
 
 export default function PatientChatWorkspace() {
-  const router = useRouter();
   const [sessionId, setSessionId] = useState("");
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [profile, setProfile] = useState<PatientProfile | null>(null);
   const [detailsUnavailable, setDetailsUnavailable] = useState(false);
   const [contextLoading, setContextLoading] = useState(true);
-  const [chatBusy, setChatBusy] = useState(false);
   const [error, setError] = useState("");
   const contextVersion = useRef(0);
 
@@ -75,7 +72,7 @@ export default function PatientChatWorkspace() {
           `Could not restore the patient context: ${messageFromError(
             reason,
             "The chat session is unavailable.",
-          )} Select the patient again to start a new session.`,
+          )} Launch Folium Agents again from Epic, or use standalone Patient Search to start a new session.`,
         );
       })
       .finally(() => {
@@ -87,10 +84,6 @@ export default function PatientChatWorkspace() {
     };
   }, []);
 
-  function findPatient() {
-    router.push("/patients");
-  }
-
   return (
     <div className="workspace-layout">
       <PatientScope
@@ -98,8 +91,6 @@ export default function PatientChatWorkspace() {
         profile={profile}
         detailsUnavailable={detailsUnavailable}
         loading={contextLoading}
-        disabled={chatBusy || contextLoading}
-        onFindPatient={findPatient}
       />
       <div className="chat-workspace-main">
         {error && (
@@ -107,11 +98,7 @@ export default function PatientChatWorkspace() {
             {error}
           </p>
         )}
-        <Chat
-          sessionId={sessionId}
-          connected={status?.connected === true}
-          onBusyChange={setChatBusy}
-        />
+        <Chat sessionId={sessionId} connected={status?.connected === true} />
       </div>
     </div>
   );

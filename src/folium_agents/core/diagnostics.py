@@ -60,6 +60,19 @@ _FHIR_ISSUE_CODES = frozenset(
     }
 )
 _FHIR_ISSUE_SEVERITIES = frozenset({"fatal", "error", "warning"})
+_OAUTH_ERRORS = frozenset(
+    {
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        "access_denied",
+        "server_error",
+        "temporarily_unavailable",
+    }
+)
 
 
 def diagnostic(
@@ -85,8 +98,7 @@ def diagnostic(
             issue_severities.update(
                 severity
                 for severity in getattr(cause, "provider_issue_severities", ())
-                if isinstance(severity, str)
-                and severity in _FHIR_ISSUE_SEVERITIES
+                if isinstance(severity, str) and severity in _FHIR_ISSUE_SEVERITIES
             )
             cause = cause.__cause__ or cause.__context__
         if issue_codes:
@@ -96,6 +108,15 @@ def diagnostic(
         response = getattr(error, "response", None)
         if response is not None:
             status = getattr(response, "status_code", status)
+            if event == "oauth.ehr_launch_exchange_failed":
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    oauth_error = payload.get("error")
+                    if isinstance(oauth_error, str) and oauth_error in _OAUTH_ERRORS:
+                        fields["oauth_error"] = oauth_error
     if status is not None:
         fields["status"] = status
     level = (

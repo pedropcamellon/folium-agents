@@ -1,56 +1,49 @@
 # Folium Agents
 
-Folium Agents is an independent workspace for developing reusable agent workflows that can work with different electronic health record (EHR) systems. The project separates agent behavior from vendor-specific connectors, which own authentication, API calls, and mapping EHR data into stable agent-facing contracts.
+Folium Agents connects conversational chat to EHR evidence through vendor-specific connectors. Launch from Epic into a read-only chat for one authorized patient, then inspect the answer's citations and any warnings about missing or incomplete records.
 
-Epic integration is in progress.
+This is a synthetic-data training app, not a production deployment guide. It does not authenticate clinicians, diagnose, recommend treatment, or change the medical record. See [Epic chat](docs/epic-chat.md) for supported features and limitations.
 
-## Run the app
+## Run the Epic sandbox
 
-Set these variables in the repository-root `.env` file. Keep `.env` untracked and do not paste secrets into source control, chat logs, or issue files:
+You need Docker Desktop, access to a non-production Epic sandbox/LaunchPad registration, and a configured model endpoint for chat. Use synthetic sandbox records only.
+
+Create a repository-root `.env` file with local values. Keep it private and do not paste credentials, authorization URLs, or patient data into source control, chat logs, or issue files:
 
 ```dotenv
-EPIC_CLIENT_ID=your-epic-sandbox-client-id
+EPIC_CLIENT_ID=your-sandbox-client-id
 EPIC_REDIRECT_URI=http://localhost:8000/api/epic/callback
 EPIC_TOKEN_AUTH_METHOD=none
 FOLIUM_AGENTS_FRONTEND_ORIGIN=http://localhost:3000
-FOLIUM_AGENTS_MODEL_BASE_URL=https://your-resource.openai.azure.com/openai/v1
-FOLIUM_AGENTS_MODEL_NAME=your-azure-model-deployment
-FOLIUM_AGENTS_MODEL_API_KEY=replace-with-local-secret
+FOLIUM_AGENTS_MODEL_BASE_URL=https://your-model-resource.example/openai/v1
+FOLIUM_AGENTS_MODEL_NAME=your-model-deployment
+FOLIUM_AGENTS_MODEL_API_KEY=your-local-model-key
 FOLIUM_AGENTS_MODEL_API_KEY_HEADER=api-key
 ```
 
-Configure a non-production Epic app for provider-level patient search and the approved read-only clinical and claims access. Register the exact callback `http://localhost:8000/api/epic/callback`; configure the client authentication method and required Epic interactions for the app. Use synthetic sandbox data only.
+The code defaults `EPIC_ISSUER` to `https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4`; set it only when the launch issuer must differ. The launch `iss` must exactly match this setting, and the app-registration callback must exactly match `EPIC_REDIRECT_URI`. The model URL, deployment name, and key are required for chat responses. For Epic registration, launch instructions, and known issues, follow the [Epic guide](docs/epic-sandbox.md).
 
-If Epic displays `Invalid OAuth 2.0 request`, verify the client ID, exact callback, authorization-code flow with PKCE S256, token authentication method, and required Patient.Search, Clinical, and Claims interactions. Recreate the API service after changing `.env`. Do not share the full authorization URL.
-
-Start Docker Desktop. From the repository root, run:
+Start the services from the repository root:
 
 ```bash
 docker compose up --build
 ```
 
-Open **http://localhost:3000** after the services start. Patient Search and Chat are separate pages; the selected patient appears in the workspace scope outside the conversation. Search for a synthetic patient, select a result, and complete the patient-scoped chat authorization. The API runs at http://localhost:8000; the CLI is optional and does not start with the web app.
+Check `http://localhost:8000/healthz` returns `{"status":"ok"}`, then open **http://localhost:3000**. Use `localhost` consistently for the browser, registered callback, and Epic launch URL; mixing it with `127.0.0.1` changes the browser origin and cookie context. Continue with [Launch from Epic](docs/epic-sandbox.md#launch-from-epic).
 
-Use `docker compose up --watch` when developing with Compose Watch.
-
-For local development without containers, run the API and frontend in separate terminals from the repository root.
-
-API:
+After changing Compose-provided environment values, recreate the API:
 
 ```bash
-uv sync
-uv run folium-agents-api
+docker compose up -d --no-deps --force-recreate api
 ```
 
-Frontend:
+Wait for `/healthz` to respond before launching again. API recreation clears pending authorization; start a fresh Epic launch rather than refreshing an old callback.
 
-```bash
-cd frontend
-pnpm install --frozen-lockfile
-pnpm dev
-```
+Compose binds both web services to loopback, and its model-response logging is enabled for synthetic-data debugging. Do not use this setup with real patient data or production log sinks. Stop with `Ctrl+C`, then run `docker compose down`; do not add `-v` unless you intend to delete saved connections and keys.
 
-Stop Compose with `Ctrl+C`, then run `docker compose down`. Do not add `-v` unless you intend to delete saved connections and keys.
+### Secondary path: standalone patient search
+
+The app's `/patients` page remains available for a non-launch sandbox workflow: search by demographics, select a candidate explicitly, then authorize that patient's chat separately. Search results are candidates, not a patient roster. This is separate from the primary Epic-launched workflow.
 
 ## Architecture
 
@@ -69,7 +62,7 @@ The harness core provides vendor-neutral agent capabilities and discovers option
 - `terraform/` — Azure OpenAI account and model deployment
 - `docker-compose.yml` — local web app services
 - `src/folium_agents/openemr.py` — read-only OpenEMR FHIR client
-- `docs/epic-sandbox.md` — Epic sandbox setup and current proof
+- `docs/epic-sandbox.md` — Epic sandbox setup and launch instructions
 - `docs/epic-chat.md` — Epic chat feature overview, implemented behavior, and boundaries
 - `docs/openemr-demo.md` — OpenEMR demo setup and current proof
 
@@ -84,6 +77,14 @@ uv sync
 uv run pytest
 uv run ruff check .
 ```
+
+For connector discovery without web chat:
+
+```bash
+uv run folium-agents epic discover
+```
+
+The CLI is optional and is not started by Compose.
 
 Folium Agents lets a user talk to their EHR through a local FastAPI + Next.js app. The API discovers EHR connectors through entry points; Epic is one connector and does not define the product or chat workflow. See [docs/epic-chat.md](docs/epic-chat.md) for the Epic feature overview and current implementation boundaries.
 

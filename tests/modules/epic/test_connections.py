@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import logging
 import shutil
 import time
@@ -47,6 +49,7 @@ def persistent_connections(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(api, "store", store)
     monkeypatch.setattr(api, "sessions", {})
     monkeypatch.setattr(api, "patient_search_sessions", {})
+    monkeypatch.setattr(api, "ehr_launches", {})
     config = EpicConfig(
         _env_file=None,
         client_id="synthetic-client",
@@ -107,6 +110,143 @@ def authorize(client: TestClient, patient: str) -> str:
     )
     assert callback.status_code == 307
     return session_id
+
+
+def test_ehr_launch_binds_browser_and_token_patient(persistent_connections) -> None:
+    _, _, connector = persistent_connections
+    client = TestClient(api.app, base_url="http://localhost")
+    response = client.get(
+        "/api/epic/launch",
+        params={"iss": EpicConnector._config().issuer, "launch": "synthetic-handle"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 307
+    assert response.headers["referrer-policy"] == "no-referrer"
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["launch"] == ["synthetic-handle"]
+    assert query["aud"] == [EpicConnector._config().issuer]
+    assert "launch" in query["scope"][0].split()
+    assert "launch/patient" not in query["scope"][0].split()
+    assert query["code_challenge_method"] == ["S256"]
+    state = query["state"][0]
+    session_id = api.ehr_launches[state].session_id
+    verifier = connector._launch_sessions[session_id].verifier
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert query["code_challenge"] == [challenge]
+
+    wrong_browser = TestClient(api.app, base_url="http://localhost")
+    callback = {"state": state, "code": "synthetic-patient"}
+    assert wrong_browser.get("/api/epic/callback", params=callback).status_code == 400
+    assert state in api.ehr_launches
+    completed = client.get(
+        "/api/epic/callback", params=callback, follow_redirects=False
+    )
+    assert completed.status_code == 307
+    assert parse_qs(urlparse(completed.headers["location"]).query)["session_id"] == [
+        session_id
+    ]
+    assert api.sessions[session_id].patient_id == "synthetic-patient"
+    assert client.get(f"/api/sessions/{session_id}").json()["patientId"] == (
+        "synthetic-patient"
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(connector.get_connection_status(session_id, "other-patient"))
+    assert client.get("/api/epic/callback", params=callback).status_code == 400
+    api.sessions.clear()
+    connector._sessions.clear()
+    restored = client.get(f"/api/sessions/{session_id}")
+    assert restored.status_code == 200
+    assert restored.json()["patientId"] == "synthetic-patient"
+    assert restored.json()["connected"] is True
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"iss": "https://untrusted.example.test/fhir", "launch": "handle"},
+        {"iss": "http://localhost/fhir", "launch": "handle"},
+        {"launch": "handle"},
+        {"iss": "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4"},
+        {
+            "iss": "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4",
+            "launch": "",
+        },
+    ],
+)
+def test_ehr_launch_rejects_invalid_input_before_discovery(
+    persistent_connections, monkeypatch: pytest.MonkeyPatch, params: dict[str, str]
+) -> None:
+    async def reject_discovery(_self):
+        raise AssertionError("Invalid launch must not trigger discovery.")
+
+    monkeypatch.setattr(EpicSmartClient, "discover", reject_discovery)
+    client = TestClient(api.app, base_url="http://localhost")
+    assert client.get("/api/epic/launch", params=params).status_code == 400
+    assert not api.ehr_launches
+
+
+@pytest.mark.parametrize(
+    "outcome", ["denied", "missing-patient", "invalid-patient", "expired"]
+)
+def test_ehr_launch_failure_cannot_create_or_replay_session(
+    persistent_connections, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    _, _, connector = persistent_connections
+    client = TestClient(api.app, base_url="http://localhost")
+    response = client.get(
+        "/api/epic/launch",
+        params={"iss": EpicConnector._config().issuer, "launch": "handle"},
+        follow_redirects=False,
+    )
+    state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+    session_id = api.ehr_launches[state].session_id
+    params = {"state": state, "code": "synthetic-patient"}
+    if outcome == "denied":
+        params = {"state": state, "error": "access_denied"}
+    elif outcome == "expired":
+        api.ehr_launches[state].created_at -= api.LAUNCH_TTL_SECONDS
+    else:
+
+        async def invalid_patient(_self, _smart, **_kwargs):
+            patient = None if outcome == "missing-patient" else "../other-patient"
+            return EpicToken(access_token="synthetic", expires_in=3600, patient=patient)
+
+        monkeypatch.setattr(EpicSmartClient, "exchange_code", invalid_patient)
+    failed = client.get("/api/epic/callback", params=params, follow_redirects=False)
+    assert failed.status_code in {400, 502}
+    assert session_id not in api.sessions
+    assert session_id not in connector._launch_sessions
+    assert client.get("/api/epic/callback", params=params).status_code == 400
+
+
+def test_ehr_launch_rejects_duplicate_parameters_and_redacts_logs(
+    persistent_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = TestClient(api.app, base_url="http://localhost")
+    issuer = EpicConnector._config().issuer
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        invalid = client.get(
+            "/api/epic/launch",
+            params=[("iss", issuer), ("iss", issuer), ("launch", "secret-handle")],
+        )
+        response = client.get(
+            "/api/epic/launch",
+            params={"iss": issuer, "launch": "secret-handle"},
+            follow_redirects=False,
+        )
+        state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+        client.get(
+            "/api/epic/callback",
+            params={"state": state, "error": "secret-provider-error"},
+        )
+    assert invalid.status_code == 400
+    assert "secret-handle" not in caplog.text
+    assert "secret-provider-error" not in caplog.text
+    assert state not in caplog.text
 
 
 def test_patient_authorization_requests_combined_explicit_scopes(
@@ -770,9 +910,7 @@ def test_restart_isolation_refresh_and_local_revocation(
     )
     assert client.delete(f"/api/sessions/{first}").status_code == 204
     api.sessions.clear()
-    monkeypatch.setattr(
-        api, "connectors", {"epic": _epic_provider(EpicConnector())}
-    )
+    monkeypatch.setattr(api, "connectors", {"epic": _epic_provider(EpicConnector())})
     assert client.get(f"/api/sessions/{first}").status_code == 404
     assert client.get(f"/api/sessions/{second}").json()["connected"]
 

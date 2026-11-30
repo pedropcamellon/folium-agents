@@ -1,4 +1,3 @@
-import { Button } from "@/components/ui/button";
 import type { ConnectionStatus, PatientProfile } from "@/lib/api";
 
 type PatientScopeProps = {
@@ -6,8 +5,6 @@ type PatientScopeProps = {
   profile: PatientProfile | null;
   detailsUnavailable: boolean;
   loading: boolean;
-  disabled: boolean;
-  onFindPatient: () => void;
 };
 
 export default function PatientScope({
@@ -15,8 +12,6 @@ export default function PatientScope({
   profile,
   detailsUnavailable,
   loading,
-  disabled,
-  onFindPatient,
 }: PatientScopeProps) {
   const connected = status?.connected === true;
   const patientName =
@@ -24,9 +19,11 @@ export default function PatientScope({
     (connected ? `Patient ${status.patientId}` : "No patient selected");
 
   return (
-    <aside className="panel chart-sidebar" aria-labelledby="patient-scope-title">
-      <p className="section-kicker">Workspace</p>
-      <h2 id="patient-scope-title">Patient context</h2>
+    <aside
+      className="panel chart-sidebar"
+      aria-labelledby="patient-scope-title"
+    >
+      <h2 id="patient-scope-title">Patient Information</h2>
       {connected ? (
         <>
           <div className="context-row">
@@ -41,18 +38,6 @@ export default function PatientScope({
             <span>Date of birth</span>
             <strong>{profile?.birthDate ?? "Not available"}</strong>
           </div>
-          <div className="context-row">
-            <span>Connection</span>
-            <strong>EHR connected</strong>
-          </div>
-          <div className="context-row">
-            <span>Access</span>
-            <strong>Clinical and Claims reads requested</strong>
-          </div>
-          <div className="context-row">
-            <span>Session</span>
-            <strong>Connection retained; chat not saved</strong>
-          </div>
           {detailsUnavailable && (
             <p className="muted" role="status">
               Patient details are not available for this connection.
@@ -65,23 +50,9 @@ export default function PatientScope({
         </p>
       ) : (
         <p className="muted">
-          Select a patient to start a read-only conversation.
+          Launch from Epic to start a read-only conversation for a patient.
         </p>
       )}
-      <Button
-        variant="secondary"
-        size="sm"
-        className="context-action"
-        type="button"
-        onClick={onFindPatient}
-        disabled={disabled}
-      >
-        {connected ? "Change patient" : "Find a patient"}
-      </Button>
-      <div className="sidebar-note">
-        Chart answers use records available to this authorized session. Review
-        the sources attached to each response.
-      </div>
     </aside>
   );
 }

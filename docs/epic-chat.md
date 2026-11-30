@@ -1,27 +1,51 @@
-# Epic Chart Chat
+# Epic patient chat
 
 ## Overview
 
-Epic is the first EHR connector for the provider-neutral Folium Agents chat. The integration uses SMART authorization and FHIR reads to support a locally run, synthetic-data workflow.
+Folium Agents provides read-only, patient-focused chat through EHR connectors. Epic is the first supported connector, using SMART authorization to obtain patient context and FHIR to read supported chart records.
 
-![Epic chat interface](image.png)
+Launch from Epic, ask about the authorized patient's records, and review the answer's citations, retrieval warnings, and coverage limitations. The conversation remains bound to that patient; it does not change the medical record.
 
-![Epic patient workspace](image-1.png)
+![Folium Agents patient chat before an Epic launch](epic-patient-chat.png)
 
-## Implemented
+![alt text](image.png)
 
-Patient Search and Chat are separate pages. Patient Search uses given name, family name, and date of birth, and requires the clinician to select a candidate explicitly. Search results are candidates, not a complete patient list; an empty result does not prove that no matching patient exists.
+![Folium Agents patient chat after an Epic launch](image-1.png)
 
-After selection, the app starts patient-scoped authorization for chat. The provider-level search grant is not reused for chart reads. Chat reads supported medication, allergy, condition, and demographic records for the selected patient.
+![alt text](image-2.png)
 
-The same patient-bound chat supports read-only claims searches. Results are checked against the selected patient, and incomplete retrieval is reported explicitly. An empty claims result is presented as no matching claims, not as a zero balance or payment status.
+The workspace requires an authorized patient context before chat is available.
 
-Answers cite returned evidence and report limitations. The app does not diagnose, recommend treatment, place orders, change the medical record, post payments, or infer internal payment or balance status from claim data.
+The documented setup uses synthetic sandbox data and is not a production deployment guide. The app does not provide clinician identity authentication, diagnose, recommend treatment, or place orders.
 
-## Boundaries and status
+## Using patient chat
 
-Epic integration is in progress. The target Epic app and clinician must be approved for patient search and the patient-scoped chart resources used by the workflow. Authorization support and populated chart or claims results must be verified in the target environment; capability metadata and offline tests do not establish live access.
+Use Epic LaunchPad to open the patient workspace through a top-level SMART launch. Authorization supplies the patient context for chat. See the [README](../README.md#run-the-epic-sandbox) to configure and run the app, and the [Epic guide](./epic-sandbox.md) for registration, launch instructions, and known issues.
 
-The local workflow is for synthetic sandbox data and does not provide clinician identity authentication. Tokens remain server-side, patient context is checked for each read, and chat transcripts are not persisted. The provider-search token and patient-scoped chat authorization remain separate.
+The chat can read supported demographics, active medication requests, allergies, and conditions for its selected patient. A missing, suppressed, or incomplete response must remain a warning; it is not evidence that the patient has no such records. Answers expose returned sources and coverage limitations. Chat transcripts are not persisted.
 
-The app does not enumerate patients, present search as a roster, fall back to mock patient data, or perform financial actions. EOB data does not establish an internal billing ledger, payment posting, or outstanding balance.
+The interface focuses on questions about the current patient. The sidebar shows patient details without connection, access, or session status rows. A footer states that chat is read-only and does not modify the patient chart.
+
+MedicationRequest retrieval can be suppressed or incomplete. Review the warnings before relying on an answer as a complete medication list. LaunchPad supports local sandbox testing; Hyperdrive and deployment alongside another Epic installation remain untested.
+
+There is no workspace navigation bar or Patient Search link. Start from Epic to supply the patient context. The separate standalone search route remains implemented, but is not part of this workflow; its provider-level search grant is not reused for chart reads.
+
+## Open another patient's chat
+
+Chat stays bound to the patient supplied by authorization; it has no **Change patient** action. Close the chat tab, return to Epic, open the other patient's chart, and launch Folium Agents again. In LaunchPad, select the other authorized synthetic patient and start a fresh launch.
+
+The new launch opens a separate patient context and conversation. Changing the chart in Epic does not update an already-open chat. Closing a tab does not revoke the retained connection.
+
+## Claims and financial limitations
+
+The current launch requests ExplanationOfBenefit read/search permission, and the backend retains a patient-bound claims tool and search endpoint. The interface does not promote Financials or claims questions. The repository also contains a synthetic financial investigation implementation; it is not a verified Epic financial workflow.
+
+Opening the workspace does not verify granted Claims permissions or Claims retrieval. ExplanationOfBenefit records describe health-plan claims; they do not prove provider billing, remittance, internal payment posting, or an outstanding balance. Financial actions are not performed.
+
+## Boundaries
+
+- The launch is a top-level browser redirect; iframe behavior is not verified or supported.
+- The launch issuer must exactly match the configured Epic issuer, and the browser must be able to reach both the launch URL and the configured frontend.
+- Patient context comes from the authorization response. The app does not enumerate patients or accept a model-supplied patient override.
+- A successful authorization, requested scope, or HTTP response does not prove that a resource was granted or returned.
+- The local Compose configuration is synthetic-data-only and is not production-ready. Site deployment and Hyperdrive integration remain untested.

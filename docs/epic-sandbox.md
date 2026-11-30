@@ -1,137 +1,81 @@
-# Epic sandbox connector and CLI
+# Epic sandbox setup
 
-The Epic adapter is the first implementation of the provider-neutral EHR
-connector contract. It uses SMART on FHIR for read-only synthetic sandbox
-access. The CLI's direct Patient lookup uses an explicit FHIR ID. The web
-search uses demographics and returns candidates, not an exhaustive roster.
+This guide configures a local, synthetic-data workflow: launch Folium Agents from an Epic patient context, then ask about that authorized patient's supported records. It is not a production or customer-install guide.
 
-## Configure
+## How to test
 
-Set these variables in the repository-root `.env` file. Keep the private key
-outside source control and use the exact callback URI registered for the Epic
-sandbox app.
+1. Complete [Prerequisites and registration](#prerequisites-and-registration) and start the app using the linked README instructions.
+2. Follow [Launch from Epic](#launch-from-epic) with an authorized synthetic patient. Complete SMART authorization and confirm that the patient chat opens with that patient's context.
+3. Ask about the patient's allergies or conditions. Review the cited sources and any retrieval warnings before treating the answer as complete.
+4. Ask about available medication information. If retrieval is suppressed or incomplete, confirm that the answer reports the limitation rather than claiming the patient takes no medications.
 
-```dotenv
-EPIC_CLIENT_ID=your-sandbox-client-id
-EPIC_REDIRECT_URI=http://localhost:8765/callback
-EPIC_TOKEN_AUTH_METHOD=none
-EPIC_SCOPE=<configured-sandbox-permissions>
+Verify Claims permissions and retrieval separately; opening chat does not prove either. LaunchPad testing does not validate Hyperdrive or deployment alongside another Epic installation.
+
+## Prerequisites and registration
+
+Follow [Run the Epic sandbox](../README.md#run-the-epic-sandbox) to configure and start the app. You also need access to a non-production Epic sandbox/LaunchPad registration and an authorized synthetic patient.
+
+For this local setup, select **Clinicians or Administrative Users** as the application audience and leave **Is Confidential Client** unchecked. Set `EPIC_CLIENT_ID` to the app's **Non-Production Client ID**. Register the exact redirect URI `http://localhost:8000/api/epic/callback` and use `EPIC_TOKEN_AUTH_METHOD=none`. Do not change another registration's authentication settings without checking its requirements. The launch must be enabled for the intended user type and provide the EHR launch context. At code level, launch authorization requests `openid`, `fhirUser`, `launch`, and read/search scopes for Patient, MedicationRequest, AllergyIntolerance, Condition, and ExplanationOfBenefit. The app must have the corresponding read-only interactions enabled. Requested scopes do not guarantee granted access. Follow the permissions and user-type requirements shown by the target Epic environment.
+
+## Launch from Epic
+
+In Epic LaunchPad, set **Enter launch URL** to:
+
+```text
+http://localhost:8000/api/epic/launch
 ```
 
-The default `none` method sends the client ID and PKCE verifier without a
-client secret or private key. Use the authentication method configured for
-your Epic app registration. The `patients` command requires Patient read/search. The web chat uses a
-separate patient-scoped SMART grant for its registered read-only resources.
-Verify those scopes against the Epic app registration and actual sandbox grant
-before relying on any resource type. See [Epic chat setup](./epic-chat.md).
+This is the launch entry point, not the registered callback. Select the app and an authorized synthetic patient in LaunchPad. Leave optional OAuth context tokens empty and click **Launch**. Epic supplies `iss` and `launch`; do not enter either value manually. After authorization, the app returns to the patient chat. Try a bounded question such as “What allergy or condition information is available for this patient?” Review the cited sources and any retrieval warnings before treating the answer as complete.
 
-Private-key JWT is optional. To use it, upload your public key to the Epic app
-registration, then set `EPIC_TOKEN_AUTH_METHOD=private_key_jwt` and
-`EPIC_PRIVATE_KEY_PATH` to the corresponding local private key. Set
-`EPIC_PRIVATE_KEY_ID` if Epic provides or requires a key ID. Never commit the
-private key, passphrase, authorization code, or access token.
+The launch uses browser-bound state, PKCE, and a short-lived cookie and pending state. The pending launch is held in API process memory; if the API restarts, begin a fresh launch rather than refreshing or replaying an old callback. Do not save or share authorization URLs, launch handles, codes, tokens, patient identifiers, or raw chart responses.
 
-## Run
+## Secondary standalone path
 
-From the repository root:
+The web app's `/patients` route remains available when testing without an EHR launch. It searches by given name, family name, and date of birth, returns candidates rather than a complete patient list, and requires explicit selection followed by separate patient-scoped authorization. An empty result does not prove that no matching patient exists.
 
-```bash
-uv sync
-uv run folium-agents epic discover
-uv run folium-agents epic patients --patient-id <FHIR_ID>
+## Known issues and solutions
+
+### Missing required query parameter: state
+
+The callback can return:
+
+```json
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["query", "state"],
+      "msg": "Field required",
+      "input": null
+    }
+  ]
+}
 ```
 
-`epic discover` also reads the FHIR capability metadata to show available
-resource interactions and Patient search parameters. This metadata is
-server-wide and does not grant those interactions to the app; the app
-registration and permissions still control access. The CLI
-patient command uses a Patient FHIR ID from its
-[test patient documentation](https://fhir.epic.com/Documentation?docId=testpatients).
-The patient command authorizes through the browser, verifies OAuth state and
-PKCE, then searches by that ID. The response may contain the full Patient
-resource, but the CLI displays only its ID and name. OAuth tokens are cached
-in the OS credential store and are never displayed by the CLI.
+**Cause:** LaunchPad is sending the initial `iss` and `launch` parameters to the callback instead of the launch endpoint. The callback expects `code` and `state` from the authorization response.
 
-The sandbox contains synthetic test data. This does not authorize access to
-production systems; each Epic customer controls and approves its own
-connection.
+**Solution:**
 
-## Patient search and scope authorization
+1. Set LaunchPad's **Enter launch URL** to `http://localhost:8000/api/epic/launch`.
+2. Keep the registered redirect URI as `http://localhost:8000/api/epic/callback`.
+3. Start a fresh launch. Do not refresh the old callback or supply state manually.
 
-The web app starts with provider-level access for demographic Patient.Search.
-Search uses given name, family name, and date of birth in `YYYY-MM-DD` format,
-without unverified matching modifiers. This matches Epic's
-documented default minimum data set; organizations can require additional
-demographics. A name-only experiment returned a provider rejection, but the
-exact cause remains unconfirmed because the original OperationOutcome code and
-severity were not captured. Search results require explicit patient
-selection. If a search returns no matches, check the details or access; do not
-conclude that no patient exists. This search is not a complete patient roster.
-Recognized no-match outcomes are shown as empty results. Other Epic errors or
-warnings remain explicit failures; internal diagnostics retain only allowlisted
-issue categories and severity, not provider text.
+The launch endpoint creates the pending authorization state before sending the browser to Epic. A normal authorization response then returns that state to the callback.
 
-After selection, the app starts the existing patient-scoped SMART PKCE
-authorization for Clinical and Claims. The provider search token is not reused
-for patient chart reads. The patient grant includes the required clinical
-patient-context and claims permissions; it does not request wildcard access.
-Each patient chat remains bound to its selected patient.
-Changing patients clears the conversation and starts a new patient
-authorization context. Use the same hostname for the app and registered
-callback (for example, `localhost`) so the browser can return the session.
+### Other launch and retrieval issues
 
-Epic's documented search behavior does not prove that the configured app and
-clinician have the required provider-level security. Verify the app
-registration, user type, organization-specific minimum data set, and live
-synthetic search separately. CapabilityStatement metadata and offline tests
-are not proof of authorization.
+- **Invalid launch request or missing `iss`/`launch`:** verify that LaunchPad points to `/api/epic/launch`, not `/api/epic/callback`. The callback expects OAuth `code` and `state`.
+- **Issuer rejected:** the launch issuer must exactly match `EPIC_ISSUER`.
+- **Redirect or callback error:** compare the registered redirect URI and `EPIC_REDIRECT_URI` character-for-character. Keep the same hostname from launch through callback.
+- **Token exchange or `invalid_client`/`unauthorized_client`:** check the configured Client ID, client-authentication method, callback URI, and non-production registration. Use sanitized backend diagnostics to identify the failure stage; the error alone does not identify a specific setting.
+- **Browser-session or state error:** start a new top-level launch. A pending launch expires after five minutes and is lost when the API process restarts.
+- **Chat unavailable:** verify `/healthz`, the model endpoint configuration, and whether Epic authorization returned a patient context. Reauthorize by launching again when the connection is unavailable or expired.
+- **Suppressed or incomplete chart result:** preserve the warning; it is not a verified empty result. Check the target app's enabled interactions and available synthetic records rather than treating requested scopes as proof of a grant.
 
-The Epic app must enable the required clinical and claims interactions for the
-relevant user types. Epic may grant claims search and read access separately;
-both are required for claims retrieval. The claims search uses the shared
-authorization and validates every returned EOB against the selected patient.
-If the granted permissions do not include both capabilities, claims access is
-reported separately from an expired session or malformed response. When
-requested permissions change, an older saved connection must be reauthorized
-before it can be used for Claims.
+## Using this beside an Epic installation
 
-Epic's current [Claim Search specification](https://fhir.epic.com/Specifications?api=1073)
-requires a selected patient and makes a creation-date filter optional.
-Financials searches claims across all available dates for that patient.
-Requests that are not restricted to claims can also return prior
-authorizations, which are outside this feature's scope and can generate a
-subtype-specific suppression warning. Pagination stays on the same host and
-resource; any patient filter must match, and each EOB on every page must
-reference the selected patient. Duplicate IDs, invalid results, and
-non-claim EOBs are rejected.
-Search stops after 10 pages, 1,000 records, or
-60 seconds with an explicit failure instead of accepting partial evidence.
-If a limit is reached, the request fails; it never presents a partial list as
-complete.
+The Epic app does not run inside the Epic server. It is a separate web app opened by a top-level browser launch. The clinician's browser must be able to reach the launch endpoint, callback, frontend, and API; `localhost` refers to that browser's own computer, not the Epic server.
 
-Epic's current [Claim Search specification](https://fhir.epic.com/Specifications?api=1073)
-requires a selected patient and makes a creation-date filter optional. The app
-does not enumerate patients, assume an organization-wide queue, or fall back
-to local fixtures. A rejected request reports the upstream HTTP status without
-exposing provider diagnostics. Successful results show source, selected
-patient, retrieval completeness, pagination, coverage limitations, and EOB
-amounts without inventing an outstanding balance.
+The checked-in Compose setup binds API and frontend ports to `127.0.0.1` and sets the frontend API URL to local addresses. Although the API redirect and frontend-origin settings are configurable, changing only those values does not make this Compose setup reachable from another machine. A site deployment needs a site-approved HTTPS host, reachable frontend/API routing, exact registered callback and Epic issuer, and frontend API settings that point to those reachable URLs. This repository does not provide or verify a general customer-install recipe. The launch is top-level; iframe behavior is unsupported/unverified.
 
-EOB adjudication is not internal posting evidence. Investigation and posting
-preview remain unavailable for Epic records until remittance and internal
-posting sources are verified. Chat can summarize returned EOB evidence with
-citations and limitations; it cannot post payments or infer internal balances.
-The shared chat does not call the legacy synthetic investigation API and never
-falls back to its fixtures.
-
-When no claims are available for the selected patient, chat clearly reports
-that no matching claims were found. This does not mean the patient has a zero
-balance or confirm payment or posting status. If the search fails or results
-are incomplete, chat reports that condition instead of presenting an empty
-result. Claim availability depends on the records accessible through the
-configured Epic sandbox.
-
-The standalone MedicationRequest review command has been superseded by the
-open-flow web chat. Its currently implemented resource coverage is provisional
-until actual Epic sandbox interactions and app scopes are confirmed. Offline
-tests do not establish sandbox or customer interoperability.
+There is an additional current limitation for non-sandbox targets: the ExplanationOfBenefit reader contains a public-Epic-sandbox issuer check. Thus the presence of an `EPIC_ISSUER` setting does not establish that Claims works against a customer Epic endpoint. Claims access and retrieval have not been verified by opening the patient workspace alone.

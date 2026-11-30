@@ -1,9 +1,11 @@
 """Epic implementation of the provider-neutral EHR chat contract."""
 
 import asyncio
+import re
 import secrets
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -87,12 +89,21 @@ class EpicPatientSearchSession:
     connection_expires_at: float = 0
 
 
+@dataclass
+class EpicLaunchSession:
+    smart: SmartConfiguration
+    state: str
+    verifier: str
+    expires_at: float
+
+
 class EpicConnector:
     name = "epic"
 
     def __init__(self) -> None:
         self._sessions: dict[str, EpicSession] = {}
         self._patient_search_sessions: dict[str, EpicPatientSearchSession] = {}
+        self._launch_sessions: dict[str, EpicLaunchSession] = {}
         self._store = connection_store()
         self._refresh_lock = asyncio.Lock()
 
@@ -141,6 +152,84 @@ class EpicConnector:
             connection_expires_at=time.time() + 24 * 60 * 60,
         )
         return AuthorizationRequest(state=state, authorization_url=authorization_url)
+
+    async def start_ehr_launch(
+        self, session_id: str, issuer: str, launch: str
+    ) -> AuthorizationRequest:
+        config = self._config()
+        parsed_issuer = urlsplit(issuer)
+        if (
+            issuer != config.issuer
+            or parsed_issuer.scheme != "https"
+            or not parsed_issuer.hostname
+            or parsed_issuer.username is not None
+            or parsed_issuer.password is not None
+            or parsed_issuer.query
+            or parsed_issuer.fragment
+        ):
+            raise ValueError("The launch issuer is not trusted.")
+        if not launch.strip() or len(launch) > 2048 or not launch.isprintable():
+            raise ValueError("A valid launch context is required.")
+        scopes = [scope for scope in config.scope.split() if scope != "launch/patient"]
+        launch_config = config.model_copy(
+            update={"scope": " ".join([*scopes, "launch"])}
+        )
+        client = EpicSmartClient(launch_config)
+        smart = await client.discover()
+        if any(
+            urlsplit(endpoint).scheme != "https"
+            or not urlsplit(endpoint).hostname
+            or urlsplit(endpoint).username is not None
+            or urlsplit(endpoint).password is not None
+            for endpoint in (smart.authorization_endpoint, smart.token_endpoint)
+        ):
+            raise ValueError("SMART endpoints must use trusted HTTPS URLs.")
+        state = client.create_state()
+        verifier, challenge = client.create_pkce_pair()
+        authorization_url = client.build_authorization_url(
+            smart, state=state, code_challenge=challenge, launch=launch
+        )
+        self._launch_sessions[session_id] = EpicLaunchSession(
+            smart=smart, state=state, verifier=verifier, expires_at=time.time() + 300
+        )
+        return AuthorizationRequest(state=state, authorization_url=authorization_url)
+
+    async def complete_ehr_launch(
+        self, session_id: str, *, state: str, code: str
+    ) -> str:
+        session = self._launch_sessions.pop(session_id, None)
+        if (
+            session is None
+            or session.expires_at <= time.time()
+            or not secrets.compare_digest(session.state, state)
+        ):
+            raise ValueError("The launch authorization is invalid or expired.")
+        token = await EpicSmartClient(self._config()).exchange_code(
+            session.smart,
+            code=code,
+            returned_state=state,
+            expected_state=session.state,
+            code_verifier=session.verifier,
+        )
+        patient_id = token.patient
+        if (
+            patient_id is None
+            or re.fullmatch(r"[A-Za-z0-9.-]{1,64}", patient_id) is None
+        ):
+            raise ValueError("The launch did not return a valid patient context.")
+        lifetime = self._validate_token(token, patient_id)
+        connected = EpicSession(
+            patient_id=patient_id,
+            smart=session.smart,
+            state="",
+            verifier="",
+            token=token,
+            expires_at=time.time() + lifetime,
+            connection_expires_at=time.time() + 24 * 60 * 60,
+        )
+        self._sessions[session_id] = connected
+        self._save(session_id, connected)
+        return patient_id
 
     async def start_patient_search_authorization(
         self,
@@ -389,6 +478,7 @@ class EpicConnector:
 
     def end_session(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
+        self._launch_sessions.pop(session_id, None)
         if self._store:
             self._store.delete("epic", session_id)
 
