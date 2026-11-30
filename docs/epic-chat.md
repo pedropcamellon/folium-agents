@@ -8,11 +8,9 @@ Launch from Epic, ask about the authorized patient's records, and review the ans
 
 ![Folium Agents patient chat before an Epic launch](epic-patient-chat.png)
 
-![alt text](image.png)
+![Folium Agents patient chat showing patient details](patient-chat-overview.png)
 
-![Folium Agents patient chat after an Epic launch](image-1.png)
-
-![alt text](image-2.png)
+![Folium Agents patient chat showing retrieval warnings](patient-chat-retrieval-warning.png)
 
 The workspace requires an authorized patient context before chat is available.
 
